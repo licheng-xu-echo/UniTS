@@ -2,7 +2,7 @@ import torch
 from torch import nn
 from torch_geometric.nn import MessagePassing
 from torch_geometric.utils import add_self_loops
-from ..data import NUM_BOND_TYPE,NUM_BOND_DIRECTION,NUM_BOND_STEREO,NUM_BOND_INRING,NUM_BOND_ISCONJ,NUM_ATOM_TYPE,NUM_DEGRESS_TYPE,NUM_FORMCHRG_TYPE,\
+from ..data import UNSPECIFIED_BOND_IDX,NUM_BOND_TYPE,NUM_BOND_DIRECTION,NUM_BOND_STEREO,NUM_BOND_INRING,NUM_BOND_ISCONJ,NUM_ATOM_TYPE,NUM_DEGRESS_TYPE,NUM_FORMCHRG_TYPE,\
                            NUM_HYBRIDTYPE,NUM_CHIRAL_TYPE,NUM_AROMATIC_NUM,NUM_VALENCE_TYPE,NUM_Hs_TYPE,NUM_RS_TPYE,NUM_RADICAL_TYPES
 from torch_scatter import scatter_add
 import torch.nn.functional as F
@@ -44,7 +44,7 @@ class GINConv(MessagePassing):
 
         #add features corresponding to self-loop edges.
         self_loop_attr = torch.zeros(x.size(0), len(self.edge_embedding_lst))
-        self_loop_attr[:,0] = NUM_BOND_TYPE - 1 #bond type for self-loop edge
+        self_loop_attr[:,0] = UNSPECIFIED_BOND_IDX #bond type for self-loop edge
         self_loop_attr = self_loop_attr.to(edge_attr.device).to(edge_attr.dtype)
         edge_attr = torch.cat((edge_attr, self_loop_attr), dim = 0)
 
@@ -106,7 +106,7 @@ class GCNConv(MessagePassing):
     def forward(self, x, edge_index, edge_attr):
         edge_index,_ = add_self_loops(edge_index, num_nodes = x.size(0))
         self_loop_attr = torch.zeros(x.size(0), len(self.edge_embedding_lst))
-        self_loop_attr[:,0] = NUM_BOND_TYPE - 1  #bond type for self-loop edge
+        self_loop_attr[:,0] = UNSPECIFIED_BOND_IDX  #bond type for self-loop edge
         self_loop_attr = self_loop_attr.to(edge_attr.device).to(edge_attr.dtype)
         edge_attr = torch.cat((edge_attr, self_loop_attr), dim = 0)
         edge_embeddings = []
@@ -182,6 +182,27 @@ class GraphEncoder(nn.Module):
         for layer in range(self.gnum_layer):
             self.layer_norms.append(torch.nn.LayerNorm(self.emb_dim))
     
+    def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
+        # Legacy checkpoints used the fallback row for atom features outside the old lists.
+        # Only expand known old shapes. Keep strict loading for other size mismatches.
+        def extend_embedding(name, embedding, old_size, fallback):
+            key = prefix + name + ".weight"
+            weight = state_dict.get(key)
+            if weight is not None and weight.shape == (old_size, embedding.embedding_dim):
+                extra = weight[fallback].expand(embedding.num_embeddings - old_size, -1)
+                state_dict[key] = torch.cat([weight, extra], dim=0)
+
+        extend_embedding("x_embedding1", self.x_embedding1, 65, 64)
+        extend_embedding("x_embedding2", self.x_embedding2, 11, 10)
+        extend_embedding("x_embedding4", self.x_embedding4, 6, 5)
+        extend_embedding("x_embedding5", self.x_embedding5, 3, 2)
+        extend_embedding("x_embedding7", self.x_embedding7, 7, 6)
+        extend_embedding("x_embedding8", self.x_embedding8, 5, 4)
+        for i, gnn in enumerate(self.gnns):
+            extend_embedding(f"gnns.{i}.edge_embedding1", gnn.edge_embedding1, 6, UNSPECIFIED_BOND_IDX)
+            extend_embedding(f"gnns.{i}.edge_embedding3", gnn.edge_embedding3, 6, 3)  # STEREOANY
+        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
+
     def forward(self, x, edge_index, edge_attr):
         x_emb_lst = []
         for i in range(x.shape[1]):
